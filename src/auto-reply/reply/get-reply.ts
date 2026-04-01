@@ -227,6 +227,7 @@ export async function getReplyFromConfig(
     sessionId,
     isNewSession,
     resetTriggered,
+    scheduledResetTriggered,
     systemSent,
     abortedLastRun,
     storePath,
@@ -350,7 +351,27 @@ export async function getReplyFromConfig(
   model = resolvedModel;
 
   const maybeEmitMissingResetHooks = async () => {
-    if (!resetTriggered || !command.isAuthorizedSender || command.resetHookTriggered) {
+    if (command.resetHookTriggered) {
+      return;
+    }
+    // Scheduled/daily reset: session became stale, not triggered by /new or /reset.
+    // Fire the same hook so session-memory (and other hooks) can flush context (#43524).
+    // Guard with isAuthorizedSender: hooks must not fire when triggered by an untrusted
+    // sender who happened to message right after a stale-session rollover.
+    if (scheduledResetTriggered && command.isAuthorizedSender) {
+      await emitResetCommandHooks({
+        action: "new",
+        ctx,
+        cfg,
+        command,
+        sessionKey,
+        sessionEntry,
+        previousSessionEntry,
+        workspaceDir,
+      });
+      return;
+    }
+    if (!resetTriggered || !command.isAuthorizedSender) {
       return;
     }
     const resetMatch = command.commandBodyNormalized.match(/^\/(new|reset)(?:\s|$)/);
