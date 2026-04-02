@@ -33,6 +33,13 @@ const loadedAuthStoreCache = new Map<
   string,
   { mtimeMs: number | null; syncedAtMs: number; store: AuthProfileStore }
 >();
+const staleRuntimeAuthStoreSnapshotKeys = new Set<string>();
+
+// Map of auth store path -> mtime when the runtime snapshot was loaded.
+// Used to detect if a specific on-disk auth-profiles.json was modified externally
+// (e.g. by `openclaw models auth login` while gateway was stopped) and invalidate
+// stale runtime snapshots on startup.
+const runtimeSnapshotMtimes = new Map<string, number>();
 
 function resolveRuntimeStoreKey(agentDir?: string): string {
   return resolveAuthStorePath(agentDir);
@@ -42,6 +49,18 @@ function cloneAuthProfileStore(store: AuthProfileStore): AuthProfileStore {
   return structuredClone(store);
 }
 
+function invalidateRuntimeAuthProfileStoreSnapshots(): void {
+  runtimeAuthStoreSnapshots.clear();
+  runtimeSnapshotMtimes.clear();
+  staleRuntimeAuthStoreSnapshotKeys.clear();
+}
+
+function invalidateRuntimeAuthProfileStoreSnapshot(agentDir?: string): void {
+  const key = resolveRuntimeStoreKey(agentDir);
+  runtimeAuthStoreSnapshots.delete(key);
+  staleRuntimeAuthStoreSnapshotKeys.add(key);
+}
+
 function resolveRuntimeAuthProfileStore(agentDir?: string): AuthProfileStore | null {
   if (runtimeAuthStoreSnapshots.size === 0) {
     return null;
@@ -49,6 +68,35 @@ function resolveRuntimeAuthProfileStore(agentDir?: string): AuthProfileStore | n
 
   const mainKey = resolveRuntimeStoreKey(undefined);
   const requestedKey = resolveRuntimeStoreKey(agentDir);
+  const mainAuthPath = resolveAuthStorePath();
+  const requestedAuthPath = resolveAuthStorePath(agentDir);
+
+  // Staleness detection: if the on-disk auth-profiles.json was modified after
+  // the runtime snapshot was loaded (e.g. by `openclaw models auth login` while
+  // gateway was stopped), invalidate the snapshot so callers fall through to a
+  // fresh disk read. This prevents overwriting fresh tokens with stale cached state.
+  // Check main store staleness (always checked).
+  const mainLoadedMtime = runtimeSnapshotMtimes.get(mainKey);
+  if (mainLoadedMtime !== undefined) {
+    const mainMtime = readAuthStoreMtimeMs(mainAuthPath);
+    if (mainMtime !== null && mainMtime > mainLoadedMtime) {
+      invalidateRuntimeAuthProfileStoreSnapshots();
+      return null;
+    }
+  }
+
+  // Check agent-specific store staleness only when it differs from main.
+  if (requestedKey !== mainKey) {
+    const requestedLoadedMtime = runtimeSnapshotMtimes.get(requestedKey);
+    if (requestedLoadedMtime !== undefined) {
+      const requestedMtime = readAuthStoreMtimeMs(requestedAuthPath);
+      if (requestedMtime !== null && requestedMtime > requestedLoadedMtime) {
+        invalidateRuntimeAuthProfileStoreSnapshot(agentDir);
+        return null;
+      }
+    }
+  }
+
   const mainStore = runtimeAuthStoreSnapshots.get(mainKey);
   const requestedStore = runtimeAuthStoreSnapshots.get(requestedKey);
 
@@ -68,6 +116,9 @@ function resolveRuntimeAuthProfileStore(agentDir?: string): AuthProfileStore | n
   if (requestedStore) {
     return cloneAuthProfileStore(requestedStore);
   }
+  if (staleRuntimeAuthStoreSnapshotKeys.has(requestedKey)) {
+    return null;
+  }
   if (mainStore) {
     return cloneAuthProfileStore(mainStore);
   }
@@ -77,18 +128,35 @@ function resolveRuntimeAuthProfileStore(agentDir?: string): AuthProfileStore | n
 
 export function replaceRuntimeAuthProfileStoreSnapshots(
   entries: Array<{ agentDir?: string; store: AuthProfileStore }>,
+  snapshotMtimes?: Record<string, number>,
 ): void {
+  // Clear stale mtime keys from prior activations before populating fresh ones.
+  // This prevents removed agent paths from causing false-positive staleness detection.
+  runtimeSnapshotMtimes.clear();
+  staleRuntimeAuthStoreSnapshotKeys.clear();
+
+  // Capture mtime for each auth store file represented by entries.
+  // Use snapshotMtimes from prepare time if available, otherwise stat at activation time.
+  // Recording mtime at prepare time (not activation) closes the race window between
+  // prepareSecretsRuntimeSnapshot reading the store and this function capturing mtime.
+  for (const entry of entries) {
+    const authPath = resolveAuthStorePath(entry.agentDir);
+    const key = resolveRuntimeStoreKey(entry.agentDir);
+    const agentDirKey = entry.agentDir ?? "";
+    const mtime = snapshotMtimes?.[agentDirKey] ?? readAuthStoreMtimeMs(authPath) ?? Date.now();
+    runtimeSnapshotMtimes.set(key, mtime);
+  }
+
   runtimeAuthStoreSnapshots.clear();
   for (const entry of entries) {
-    runtimeAuthStoreSnapshots.set(
-      resolveRuntimeStoreKey(entry.agentDir),
-      cloneAuthProfileStore(entry.store),
-    );
+    const key = resolveRuntimeStoreKey(entry.agentDir);
+    staleRuntimeAuthStoreSnapshotKeys.delete(key);
+    runtimeAuthStoreSnapshots.set(key, cloneAuthProfileStore(entry.store));
   }
 }
 
 export function clearRuntimeAuthProfileStoreSnapshots(): void {
-  runtimeAuthStoreSnapshots.clear();
+  invalidateRuntimeAuthProfileStoreSnapshots();
   loadedAuthStoreCache.clear();
 }
 
@@ -616,7 +684,12 @@ export function saveAuthProfileStore(store: AuthProfileStore, agentDir?: string)
     usageStats: store.usageStats ?? undefined,
   } satisfies AuthProfileStore;
   saveJsonFile(authPath, payload);
-  writeCachedAuthProfileStore(authPath, readAuthStoreMtimeMs(authPath), payload);
+  const newMtime = readAuthStoreMtimeMs(authPath);
+  writeCachedAuthProfileStore(authPath, newMtime, payload);
+  if (newMtime !== null) {
+    runtimeSnapshotMtimes.set(runtimeKey, newMtime);
+  }
+  staleRuntimeAuthStoreSnapshotKeys.delete(runtimeKey);
   if (runtimeAuthStoreSnapshots.has(runtimeKey)) {
     runtimeAuthStoreSnapshots.set(runtimeKey, cloneAuthProfileStore(payload));
   }
