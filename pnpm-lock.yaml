@@ -583,6 +583,8 @@ importers:
         specifier: workspace:*
         version: link:../..
 
+  extensions/searxng: {}
+
   extensions/sglang: {}
 
   extensions/signal: {}
@@ -615,6 +617,8 @@ importers:
       grammy:
         specifier: ^1.41.1
         version: 1.41.1
+
+  extensions/tinyfish: {}
 
   extensions/tlon:
     dependencies:
